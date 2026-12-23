@@ -1,0 +1,62 @@
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+
+echo
+echo "=============================================="
+echo "  SPES NURA MAINLINE INITRAMFS"
+echo "=============================================="
+uname -a
+echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+echo "model: $(cat /proc/device-tree/model 2>/dev/null)"
+echo "compatible: $(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null)"
+if [ -r /proc/device-tree/qcom,board-id ]; then
+  echo -n "board-id: "
+  od -An -tx1 /proc/device-tree/qcom,board-id 2>/dev/null
+fi
+
+# Load a few essential drivers that may be modules in the Nura config.
+for m in phy-qcom-qusb2 phy-qcom-eusb2-repeater phy-qcom-m31-usb \
+         regulator-qcom-usb-vbus qcom-spmi-adc5; do
+  modprobe "$m" 2>/dev/null && echo "module loaded: $m"
+done
+
+echo
+echo "--- dmesg tail ---"
+dmesg | tail -n 60
+echo
+echo "--- modules ---"
+cat /proc/modules 2>/dev/null | head -n 40
+echo
+echo "--- framebuffer ---"
+cat /proc/fb 2>/dev/null || true
+ls -l /dev/fb* 2>/dev/null || true
+echo
+echo "--- DRM ---"
+ls -l /sys/class/drm 2>/dev/null || true
+for f in /sys/class/drm/card*-*/status; do
+  [ -r "$f" ] && echo "$f: $(cat "$f")"
+done
+echo
+echo "--- block devices ---"
+cat /proc/partitions 2>/dev/null || true
+echo
+echo "--- USB devices ---"
+ls /sys/bus/usb/devices 2>/dev/null || true
+echo
+echo "--- input devices ---"
+ls /sys/class/input 2>/dev/null || true
+echo
+echo "--- I2C devices ---"
+ls /sys/bus/i2c/devices 2>/dev/null || true
+
+echo
+echo "=== SPES-INITRAMFS-OK ==="
+echo "Waiting here; display should remain readable."
+while true; do
+  sleep 3600
+done

@@ -1,0 +1,133 @@
+name: Build Nura sm6225 test boot files
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nura-spes-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show runner resources
+        run: |
+          set -x
+          nproc
+          free -h
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison ca-certificates clang cpio curl \
+            dwarves flex gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gzip kmod libelf-dev libncurses-dev libssl-dev \
+            lld llvm lz4 make pahole python3 rsync \
+            xz-utils zip zstd
+
+      - name: Clone Nura kernel and firmware
+        run: |
+          set -eux
+          git clone --depth 1 --branch stable-sm6225 \
+            https://gitlab.nura.eco/sm6225-mainline/kernels/linux-v.7.2.1-archived.git kernel
+          git -C kernel rev-parse HEAD
+          git -C kernel log -1 --oneline
+          git clone --depth 1 --branch main \
+            https://gitlab.nura.eco/sm6225-mainline/firmwares/firmware-xiaomi-spes.git firmware
+          git -C firmware rev-parse HEAD
+          git -C firmware log -1 --oneline
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) =' kernel/Makefile
+
+      - name: Configure and build kernel
+        run: |
+          set -eux
+          cp config-postmarketos-qcom-sm6225.aarch64 kernel/.config
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export LLVM=1
+          make -C kernel olddefconfig
+          make -C kernel -j"$(nproc)" Image.gz modules dtbs
+          make -C kernel kernelrelease
+          ls -lh kernel/arch/arm64/boot/Image kernel/arch/arm64/boot/Image.gz
+          ls -lh kernel/arch/arm64/boot/dts/qcom/sm6225-xiaomi-spes*.dtb
+
+      - name: Build minimal initramfs
+        run: |
+          set -eux
+          curl -fL --retry 3 -o alpine-minirootfs.tar.gz \
+            https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz
+          ROOTFS="$PWD/initramfs-root"
+          rm -rf "$ROOTFS"
+          mkdir -p "$ROOTFS"
+          tar -xzf alpine-minirootfs.tar.gz -C "$ROOTFS"
+          mkdir -p "$ROOTFS"/proc "$ROOTFS"/sys "$ROOTFS"/dev \
+                   "$ROOTFS"/lib/firmware "$ROOTFS"/lib/modules \
+                   "$ROOTFS"/tmp "$ROOTFS"/run "$ROOTFS"/root
+
+          # Firmware blobs (SPES + SPESN trees)
+          cp -a firmware/qcom "$ROOTFS/lib/firmware/"
+
+          # Modules installed from the build we just did
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export LLVM=1
+          make -C kernel INSTALL_MOD_PATH="$ROOTFS" INSTALL_MOD_STRIP=1 modules_install
+          KREL="$(cat kernel/include/config/kernel.release)"
+          echo "KREL=$KREL"
+          ls "$ROOTFS/lib/modules/$KREL" | head
+          du -sh "$ROOTFS/lib/modules/$KREL" "$ROOTFS/lib/firmware/qcom"
+
+          # Remove broken build/source symlinks from modules_install
+          rm -f "$ROOTFS/lib/modules/$KREL/build" "$ROOTFS/lib/modules/$KREL/source"
+
+          # Console device nodes needed before devtmpfs is mounted
+          sudo mknod -m 600 "$ROOTFS/dev/console" c 5 1
+          sudo mknod -m 666 "$ROOTFS/dev/null" c 1 3
+          sudo install -m 755 scripts/initramfs-init "$ROOTFS/init"
+
+          # Pack newc cpio, gzip compressed
+          cd "$ROOTFS"
+          sudo find . -print0 | sudo cpio --null -ov --format=newc 2>/tmp/cpio.log | gzip -9 > "$PWD/../initramfs.cpio.gz"
+          cd ..
+          ls -lh initramfs.cpio.gz
+          du -sh "$ROOTFS"
+
+      - name: Collect artifacts
+        run: |
+          set -eux
+          mkdir -p out
+          cp kernel/arch/arm64/boot/Image out/Image
+          cp kernel/arch/arm64/boot/Image.gz out/Image.gz
+          cp kernel/arch/arm64/boot/dts/qcom/sm6225-xiaomi-spes-sm5602.dtb out/
+          cp kernel/arch/arm64/boot/dts/qcom/sm6225-xiaomi-spesn.dtb out/
+          cp initramfs.cpio.gz out/
+          cp kernel/.config out/config-used
+          cat kernel/include/config/kernel.release > out/kernel-release.txt
+          {
+            echo "kernel_commit=$(git -C kernel rev-parse HEAD)"
+            echo "firmware_commit=$(git -C firmware rev-parse HEAD)"
+            echo "runner=$(uname -a)"
+            echo "build_time_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > out/build-info.txt
+          ls -lh out
+          du -sh out
+
+      - name: Upload boot files
+        uses: actions/upload-artifact@v4
+        with:
+          name: nura-spes-boot
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
