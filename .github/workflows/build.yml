@@ -92,6 +92,9 @@ jobs:
           set -eux
           export ARCH=arm64
           export LLVM=1
+          # Keep the kernel release exactly 7.4.0-sm6225; without this the
+          # shallow git checkout makes setlocalversion append "+".
+          export LOCALVERSION=
           make -C kernel sm6225_defconfig
           grep -E '^(CONFIG_LOCALVERSION|CONFIG_DRM_MSM|CONFIG_DRM_PANEL_XIAOMI_38_0C|CONFIG_PHY_QCOM_QUSB2|CONFIG_QCOM_SPMI_ADC5|CONFIG_REGULATOR_QCOM_USB_VBUS|CONFIG_QCOM_SOCINFO)=' kernel/.config
           make -C kernel -j"$(nproc)" Image Image.gz modules dtbs
@@ -132,6 +135,7 @@ jobs:
           # Modules from the active v7.4 build
           export ARCH=arm64
           export LLVM=1
+          export LOCALVERSION=
           make -C kernel INSTALL_MOD_PATH="$ROOTFS" INSTALL_MOD_STRIP=1 modules_install
           KREL="$(cat kernel/include/config/kernel.release)"
           echo "KREL=$KREL"
