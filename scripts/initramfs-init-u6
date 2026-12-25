@@ -1,0 +1,39 @@
+#!/bin/sh
+# U6 active v7.4 + full Nura/Phosh direct-initramfs bootstrap.
+#
+# PID1 setup only: mount pseudo-filesystems, load the minimal early module set
+# (including active-v7.4 module phy-qcom-qusb2 for DWC3 host/NURALOG), start
+# the background NURALOG boot logger, then hand over to BusyBox init and
+# OpenRC/Phosh from the merged-/usr Nura rootfs.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+mkdir -p /proc /sys /dev /run /tmp /mnt /mnt/log /var/log 2>/dev/null
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm 2>/dev/null || true
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm 2>/dev/null || true
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null || true
+[ -e /dev/ptmx ] || ln -s pts/ptmx /dev/ptmx 2>/dev/null || true
+
+# Minimal early modules for board, regulator/ADC, USB2 HS PHY and DWC3 host.
+for m in qcom-spmi-adc5 qcom_usb_vbus-regulator socinfo phy-qcom-qusb2; do
+  modprobe "$m" >/dev/null 2>&1 || true
+done
+/bin/busybox mdev -s >/dev/null 2>&1 || true
+
+echo "==============================================================" > /dev/console 2>/dev/null || true
+echo " SPES NURA MAINLINE 7.4.0 ACTIVE V7.4 NURA/PHOSH U6" > /dev/console 2>/dev/null || true
+echo " PID1: starting background NURALOG boot logger, exec /sbin/init" > /dev/console 2>/dev/null || true
+echo "==============================================================" > /dev/console 2>/dev/null || true
+
+if [ -x /usr/bin/spes-nura-boot-logger ]; then
+  /usr/bin/spes-nura-boot-logger >/dev/null 2>&1 &
+fi
+
+if [ -x /sbin/init ]; then
+  exec /sbin/init
+fi
+exec /bin/busybox init

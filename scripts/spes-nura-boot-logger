@@ -1,0 +1,436 @@
+#!/bin/sh
+# U6 Nura/Phosh boot logger for Redmi Note 11 (spes) on active v7.4.
+# Started in the background from /init; waits for the Ventoy FAT32 NURALOG
+# partition, lets OpenRC/Phosh settle, then writes the next free
+# SPESLOG<N>.TXT + DMESG<N>.TXT pair and unmounts cleanly.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+MOUNT=/mnt/log
+TMPLOG=/var/log/spes-nura-boot.log
+STATUS=/var/log/spes-nura-boot-status
+TAG="SPES U6"
+DEVICE_WAIT=180
+GRAPHICAL_WAIT=120
+SETTLE_SECONDS=15
+FOUND=""
+LOGFILE=""
+DMESGFILE=""
+LOGSTATUS="not-run"
+
+mkdir -p "$MOUNT" /var/log /tmp /mnt 2>/dev/null || true
+: > "$TMPLOG" 2>/dev/null || true
+
+say() {
+  echo "$*" >> "$TMPLOG" 2>/dev/null || true
+}
+
+say "=============================================="
+say "  SPES NURA MAINLINE 7.4.0 ACTIVE V7.4 PHOSH U6"
+say "  full Nura/Phosh userspace boot logger"
+say "=============================================="
+say "logger_start_date_utc: $(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)"
+say "logger_start_uptime: $(cat /proc/uptime 2>/dev/null)"
+say "kernel: $(uname -a 2>/dev/null)"
+say "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+say "model: $(cat /proc/device-tree/model 2>/dev/null)"
+say "compatible: $(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null)"
+if [ -r /proc/device-tree/qcom,board-id ]; then
+  say "board-id: $(od -An -tx1 /proc/device-tree/qcom,board-id 2>/dev/null | tr -d '\n')"
+fi
+
+ensure_block_node() {
+  bname=$1
+  node=/dev/$bname
+  [ -b "$node" ] && return 0
+  dev=$(cat "/sys/class/block/$bname/dev" 2>/dev/null)
+  [ -n "$dev" ] || return 1
+  major=${dev%%:*}
+  minor=${dev#*:}
+  mknod "$node" b "$major" "$minor" 2>/dev/null || true
+  [ -b "$node" ]
+}
+
+find_nuralog() {
+  for sysb in /sys/class/block/*; do
+    [ -e "$sysb" ] || continue
+    name=${sysb##*/}
+    case "$name" in
+      loop*|ram*|zram*|sr*|fd*|md*|dm-*) continue ;;
+    esac
+    ensure_block_node "$name" || continue
+    bl=$(blkid "/dev/$name" 2>/dev/null)
+    case "$bl" in
+      *LABEL=\"NURALOG\"*|*LABEL=\'NURALOG\'*|*LABEL=NURALOG*)
+        echo "/dev/$name"
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+proc_running() {
+  want=$1
+  for p in /proc/[0-9]*; do
+    [ -r "$p/comm" ] || continue
+    comm=$(cat "$p/comm" 2>/dev/null)
+    case "$comm" in
+      "$want"|"$want"*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+run_cmd() {
+  echo "--- $* ---"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 8 "$@" 2>&1 || echo "(exit $?)"
+  else
+    "$@" 2>&1 || echo "(exit $?)"
+  fi
+}
+
+say "Scanning for FAT32 NURALOG (up to ${DEVICE_WAIT}s)..."
+i=0
+while [ "$i" -lt "$DEVICE_WAIT" ]; do
+  FOUND=$(find_nuralog)
+  if [ -n "$FOUND" ]; then
+    say "Found NURALOG on $FOUND after ${i}s"
+    break
+  fi
+  if [ $((i % 5)) -eq 0 ]; then
+    /bin/busybox mdev -s >/dev/null 2>&1 || mdev -s >/dev/null 2>&1 || true
+  fi
+  i=$((i + 1))
+  sleep 1
+done
+
+if [ -z "$FOUND" ]; then
+  LOGSTATUS="NURALOG-not-found"
+  echo "$LOGSTATUS" > "$STATUS" 2>/dev/null || true
+  exit 0
+fi
+
+say "Waiting up to ${GRAPHICAL_WAIT}s for phosh/phoc (touchless greetd autologin)..."
+g=0
+while [ "$g" -lt "$GRAPHICAL_WAIT" ]; do
+  if proc_running phosh || proc_running phoc; then
+    say "phosh/phoc detected after ${g}s"
+    break
+  fi
+  g=$((g + 1))
+  sleep 1
+done
+if [ "$g" -ge "$GRAPHICAL_WAIT" ]; then
+  say "phosh/phoc not detected within ${GRAPHICAL_WAIT}s (continuing anyway)"
+fi
+say "Settling for ${SETTLE_SECONDS}s before capture..."
+sleep "$SETTLE_SECONDS"
+
+# Re-scan in case the block device changed after OpenRC/udev coldplug.
+FOUND=$(find_nuralog)
+if [ -z "$FOUND" ]; then
+  LOGSTATUS="NURALOG-disappeared"
+  echo "$LOGSTATUS" > "$STATUS" 2>/dev/null || true
+  exit 0
+fi
+
+mounted=0
+for try in 1 2 3 4 5; do
+  mount_err=$(mount -t vfat -o rw,noatime "$FOUND" "$MOUNT" 2>&1)
+  if [ $? -eq 0 ]; then
+    mounted=1
+    break
+  fi
+  say "mount attempt $try failed: $mount_err"
+  sleep 2
+done
+if [ "$mounted" -ne 1 ]; then
+  LOGSTATUS="mount-failed on $FOUND"
+  echo "$LOGSTATUS" > "$STATUS" 2>/dev/null || true
+  exit 0
+fi
+say "Mounted $FOUND on $MOUNT"
+
+# Pick the next free slot without touching any existing log file.
+say "Existing NURALOG log slots before write:"
+ls -1 "$MOUNT"/SPESLOG*.TXT "$MOUNT"/DMESG*.TXT 2>/dev/null | sed 's#^.*/##' | while IFS= read -r line; do say "  $line"; done
+
+idx=0
+while [ "$idx" -lt 100 ]; do
+  if [ "$idx" -eq 0 ]; then
+    cand=SPESLOG.TXT
+    dmesgfile=DMESG.TXT
+  else
+    cand=SPESLOG$idx.TXT
+    dmesgfile=DMESG$idx.TXT
+  fi
+  if [ ! -e "$MOUNT/$cand" ] && [ ! -e "$MOUNT/$dmesgfile" ]; then
+    LOGFILE=$cand
+    DMESGFILE=$dmesgfile
+    break
+  fi
+  idx=$((idx + 1))
+done
+if [ -z "$LOGFILE" ]; then
+  LOGSTATUS="no-free-slot on $FOUND"
+  umount "$MOUNT" 2>/dev/null || true
+  echo "$LOGSTATUS" > "$STATUS" 2>/dev/null || true
+  exit 0
+fi
+say "Selected free slot: $LOGFILE + $DMESGFILE"
+
+{
+  echo "================ ${TAG} BOOT CONTEXT ================"
+  echo "date_utc: $(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)"
+  echo "uptime: $(cat /proc/uptime 2>/dev/null)"
+  echo "kernel: $(uname -a 2>/dev/null)"
+  echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+  echo "model: $(cat /proc/device-tree/model 2>/dev/null)"
+  echo "compatible: $(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null)"
+  if [ -r /proc/device-tree/qcom,board-id ]; then
+    echo "board-id: $(od -An -tx1 /proc/device-tree/qcom,board-id 2>/dev/null | tr -d '\n')"
+  fi
+  echo "hostname: $(hostname 2>/dev/null)"
+  echo "os-release:"
+  cat /etc/os-release 2>/dev/null
+  echo "kernel_source: https://gitlab.nura.ec/sm6225-mainline/kernels/linux v7.4 commit b9242d67169514962d3c3a1e7dcc13872c5e009f"
+  echo "init_marker: ${TAG}-NURA-PHOSH-BOOT-LOGGER"
+  echo "pid1_comm: $(cat /proc/1/comm 2>/dev/null)"
+  echo "pid1_cmdline: $(tr '\0' ' ' < /proc/1/cmdline 2>/dev/null)"
+  echo "pid1_exe: $(readlink /proc/1/exe 2>&1)"
+
+  echo
+  echo "================ PID1 / PROCESSES ================"
+  head -n 30 /proc/1/status 2>/dev/null
+  echo "--- ps (default) ---"
+  ps 2>&1
+  echo "--- ps -ef ---"
+  run_cmd ps -ef
+  echo "--- key processes (ps -ef grep) ---"
+  ps -ef 2>/dev/null | grep -iE 'greetd|phrog|phosh|phoc|gnome-session|wireplumber|pipewire|dbus|elogind|NetworkManager|ModemManager|udev|openrc' || ps 2>/dev/null | grep -iE 'greetd|phrog|phosh|phoc|gnome|wire|pipewire|dbus|elogind|Network|Modem|udev|openrc'
+
+  echo
+  echo "================ OPENRC ================"
+  echo "--- rc-status --all ---"
+  run_cmd rc-status --all
+  echo "--- rc-status ---"
+  run_cmd rc-status
+  echo "--- rc-status --crashed ---"
+  run_cmd rc-status --crashed
+  echo "--- key service status ---"
+  for s in udev dbus elogind greetd bluetooth networkmanager modemmanager pipewire wireplumber postmarketos-zram-swap; do
+    echo "### service $s"
+    run_cmd rc-service "$s" status
+  done
+  echo "--- runlevels ---"
+  for d in /etc/runlevels/*; do
+    echo "### $d"
+    ls -1 "$d" 2>&1
+  done
+  echo "--- last OpenRC/messages logs if present ---"
+  for f in /var/log/messages /var/log/rc.log /var/log/openrc.log /run/openrc/softlevel; do
+    echo "### $f"
+    if [ -r "$f" ]; then tail -n 120 "$f" 2>&1; else echo "(missing)"; fi
+  done
+
+  echo
+  echo "================ GREETD / PHOSH / USER ================"
+  echo "--- /etc/phrog/greetd-config.toml ---"
+  cat /etc/phrog/greetd-config.toml 2>&1
+  echo "--- /etc/conf.d/greetd ---"
+  cat /etc/conf.d/greetd 2>&1
+  echo "--- /etc/hostname ---"
+  cat /etc/hostname 2>&1
+  echo "--- /run/user and /home/user ---"
+  ls -lan /run/user /run/user/10000 2>&1
+  ls -lan /home/user 2>&1 | head -n 40
+  echo "--- loginctl ---"
+  run_cmd loginctl
+  run_cmd loginctl list-sessions
+
+  echo
+  echo "================ DISPLAY / DRM / FB ================"
+  echo "--- /proc/fb ---"
+  cat /proc/fb 2>&1
+  echo "--- /dev/fb* /dev/dri ---"
+  ls -l /dev/fb* /dev/dri 2>&1
+  for g in /sys/class/graphics/fb*; do
+    [ -e "$g" ] || continue
+    echo "--- $g ---"
+    for f in name virtual_size stride bits_per_pixel blank; do
+      [ -r "$g/$f" ] && echo "$f: $(cat "$g/$f" 2>/dev/null)"
+    done
+  done
+  echo "--- DRM connectors ---"
+  for c in /sys/class/drm/card*-*; do
+    [ -e "$c" ] || continue
+    echo "--- $c ---"
+    for f in status enabled name dpms modes; do
+      [ -r "$c/$f" ] && echo "$f: $(tr '\n' ' ' < "$c/$f" 2>/dev/null)"
+    done
+  done
+  echo "--- backlights ---"
+  for b in /sys/class/backlight/*; do
+    [ -e "$b" ] || continue
+    echo "--- $b ---"
+    for f in brightness max_brightness power actual_brightness; do
+      [ -r "$b/$f" ] && echo "$f: $(cat "$b/$f" 2>/dev/null)"
+    done
+  done
+
+  echo
+  echo "================ INPUT / EVDEV ================"
+  cat /proc/bus/input/devices 2>&1
+  echo "--- /sys/class/input ---"
+  ls -l /sys/class/input 2>&1
+  echo "--- /dev/input ---"
+  ls -l /dev/input 2>&1
+  for e in /sys/class/input/event*; do
+    [ -e "$e" ] || continue
+    echo "--- $e ---"
+    [ -r "$e/dev" ] && echo "dev: $(cat "$e/dev" 2>/dev/null)"
+    [ -r "$e/device/name" ] && echo "device/name: $(cat "$e/device/name" 2>/dev/null)"
+    [ -r "$e/device/phys" ] && echo "device/phys: $(cat "$e/device/phys" 2>/dev/null)"
+    [ -r "$e/device/uniq" ] && echo "device/uniq: $(cat "$e/device/uniq" 2>/dev/null)"
+    [ -r "$e/device/properties" ] && echo "device/properties: $(cat "$e/device/properties" 2>/dev/null)"
+    for cap in ev key rel abs msc sw led snd ff; do
+      [ -r "$e/device/capabilities/$cap" ] && echo "capabilities/$cap: $(cat "$e/device/capabilities/$cap" 2>/dev/null)"
+    done
+  done
+
+  echo
+  echo "================ BLOCK / STORAGE / USB / TYPEC ================"
+  echo "--- /proc/partitions ---"
+  cat /proc/partitions 2>&1
+  echo "--- block nodes ---"
+  ls -l /dev/sd* /dev/ufs* /dev/mmcblk* 2>&1
+  for b in /sys/class/block/*; do
+    [ -e "$b" ] || continue
+    name=${b##*/}
+    case "$name" in
+      loop*|ram*|zram*) continue ;;
+    esac
+    echo "--- $b ---"
+    [ -r "$b/size" ] && echo "size: $(cat "$b/size" 2>/dev/null)"
+    [ -r "$b/dev" ] && echo "dev: $(cat "$b/dev" 2>/dev/null)"
+    [ -r "$b/device/model" ] && echo "model: $(cat "$b/device/model" 2>/dev/null)"
+    [ -r "$b/device/vendor" ] && echo "vendor: $(cat "$b/device/vendor" 2>/dev/null)"
+  done
+  echo "--- /sys/bus/usb/devices ---"
+  for u in /sys/bus/usb/devices/*; do
+    [ -e "$u" ] || continue
+    echo "--- $u ---"
+    for f in busnum devnum speed version idVendor idProduct product manufacturer driver; do
+      if [ "$f" = driver ]; then
+        [ -L "$u/driver" ] && echo "driver: $(readlink "$u/driver" 2>/dev/null)"
+      else
+        [ -r "$u/$f" ] && echo "$f: $(cat "$u/$f" 2>/dev/null)"
+      fi
+    done
+  done
+  echo "--- typec / usb_role / extcon ---"
+  for f in /sys/class/typec/port*/data_role /sys/class/typec/port*/power_role /sys/class/typec/port*/role /sys/class/typec/port*/orientation /sys/class/usb_role/*/role /sys/class/extcon/*/state; do
+    [ -r "$f" ] && echo "$f: $(cat "$f" 2>/dev/null)"
+  done
+  echo "--- regulators matching usb/vbus/otg ---"
+  for r in /sys/class/regulator/regulator.*; do
+    [ -e "$r" ] || continue
+    name=$(cat "$r/name" 2>/dev/null)
+    case "$name" in
+      *usb*|*vbus*|*otg*|*rt1711*|*bq*)
+        echo "${r##*/} name=$name state=$(cat "$r/state" 2>/dev/null) microvolts=$(cat "$r/microvolts" 2>/dev/null)"
+        ;;
+    esac
+  done
+  echo "--- power supplies ---"
+  for ps in /sys/class/power_supply/*; do
+    [ -e "$ps" ] || continue
+    echo "--- ${ps##*/} ---"
+    for f in type status online present voltage_now current_now charge_now capacity temp; do
+      [ -r "$ps/$f" ] && echo "$f: $(cat "$ps/$f" 2>/dev/null)"
+    done
+  done
+
+  echo
+  echo "================ NETWORK / MODEM / MODULES ================"
+  echo "--- ip addr ---"
+  run_cmd ip addr
+  echo "--- ip route ---"
+  run_cmd ip route
+  echo "--- net devices ---"
+  for n in /sys/class/net/*; do
+    [ -e "$n" ] || continue
+    echo "${n##*/}: operstate=$(cat "$n/operstate" 2>/dev/null) address=$(cat "$n/address" 2>/dev/null)"
+  done
+  echo "--- mmcli ---"
+  run_cmd mmcli -L
+  echo "--- /proc/modules ---"
+  cat /proc/modules 2>&1
+  echo "--- /lib/modules ---"
+  ls -l /lib/modules 2>&1
+
+  echo
+  echo "================ MEMORY / MOUNTS ================"
+  echo "--- free -m ---"
+  run_cmd free -m
+  echo "--- /proc/meminfo ---"
+  cat /proc/meminfo 2>&1
+  echo "--- df -h ---"
+  df -h 2>&1
+  echo "--- df -k / /tmp /run /mnt/log ---"
+  df -k / /tmp /run "$MOUNT" 2>&1
+  echo "--- mountinfo ---"
+  cat /proc/self/mountinfo 2>&1
+
+  echo
+  echo "================ DMESG FILTERED ================"
+  dmesg 2>&1 | grep -iE 'drm|msm|panel|backlight|ads|touch|fts|focal|i2c|spmi|charger|battery|sm5602|bq2589|rt1711|typec|usb|xhci|dwc3|qusb|ufs|scsi|mmc|wifi|wcn|ath10k|firmware|error|fail|warn|denied|deferred|timeout|greetd|phosh' | tail -n 400
+
+  echo
+  echo "================ DMESG FULL ================"
+  dmesg 2>&1
+
+  echo
+  echo "================ ${TAG} LOG SUMMARY ================"
+  echo "date_utc: $(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)"
+  echo "uptime: $(cat /proc/uptime 2>/dev/null)"
+  echo "kernel: $(uname -a 2>/dev/null)"
+  echo "os: $(tr '\n' ' ' < /etc/os-release 2>/dev/null)"
+  echo "pid1: $(cat /proc/1/comm 2>/dev/null) exe=$(readlink /proc/1/exe 2>&1)"
+  echo "phosh_running: $(proc_running phosh && echo yes || echo no)"
+  echo "phoc_running: $(proc_running phoc && echo yes || echo no)"
+  echo "fb: $(tr '\n' ' ' < /proc/fb 2>/dev/null)"
+  echo "drm:"
+  for s in /sys/class/drm/card*-*/status; do
+    [ -r "$s" ] && echo "  ${s#/sys/class/drm/}: $(cat "$s" 2>/dev/null)"
+  done
+  echo "log: $LOGFILE + $DMESGFILE on $FOUND"
+  echo "=== ${TAG}-BOOT-LOG-COMPLETE ==="
+} >> "$TMPLOG" 2>&1
+
+write_ok=0
+if dmesg > "$MOUNT/$DMESGFILE" 2>/dev/null && cp "$TMPLOG" "$MOUNT/$LOGFILE" 2>/dev/null; then
+  write_ok=1
+  LOGSTATUS="saved $FOUND:$LOGFILE + $DMESGFILE"
+else
+  LOGSTATUS="write-failed on $FOUND"
+fi
+sync
+
+if umount "$MOUNT" 2>/dev/null; then
+  LOGSTATUS="$LOGSTATUS; unmounted-cleanly"
+else
+  sync
+  sleep 1
+  if umount "$MOUNT" 2>/dev/null; then
+    LOGSTATUS="$LOGSTATUS; unmounted-cleanly-retry"
+  else
+    LOGSTATUS="$LOGSTATUS; umount-failed"
+  fi
+fi
+
+echo "$LOGSTATUS" > "$STATUS" 2>/dev/null || true
+echo "SPES U6 boot logger: $LOGSTATUS" >> "$TMPLOG" 2>/dev/null || true
+# One concise console line for hardware-side confirmation.
+echo "SPES U6 boot logger: $LOGSTATUS" > /dev/console 2>/dev/null || true

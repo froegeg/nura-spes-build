@@ -1,0 +1,282 @@
+name: Build Nura v7.4 U6 full Nura/Phosh ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run_id:
+        description: "build.yml run ID providing nura-v7.4-kernel (default: latest successful build.yml run)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: nura-spes-u6-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  KERNEL_COMMIT: b9242d67169514962d3c3a1e7dcc13872c5e009f
+  FIRMWARE_COMMIT: 12066b526064691a3da463f07755f6c64973f2dd
+  A630_SQE_SHA256: 57eece0d8032b0ab2467d856c304ce22f502ae8d4b2f8169b9d1ca890ceb463c
+  FOCALTECH_SHA256: 69cc26c9111effb16caf8fb5b3784979e8aea99501c790815dc24f902a936df1
+  APK_TOOLS_STATIC_SHA256: c8e69649c92eb79df9c09dc3be25b7ff7b6c6996cd42880319a2d61f56425a67
+  KERNEL_RELEASE: 7.4.0-sm6225
+  U6_CMDLINE: console=tty0 loglevel=4 clk_ignore_unused pd_ignore_unused pmos.nosplash
+  U6_MENU_LABEL: Nura Linux 7.4.0 active v7.4 U6 - Redmi Note 11 (spes SM5602) Nura/Phosh
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show runner resources
+        run: |
+          set -x
+          nproc
+          free -h
+          df -h /
+
+      - name: Install build dependencies and qemu-user-static
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates cpio curl file gzip python3 python3-pip \
+            qemu-user-static zstd
+          sudo apt-get clean
+          file /usr/bin/qemu-aarch64-static
+
+      - name: Verify qemu-aarch64 binfmt
+        run: |
+          set -eux
+          sudo systemctl restart systemd-binfmt.service || true
+          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
+            sudo modprobe binfmt_misc || true
+            if ! mountpoint -q /proc/sys/fs/binfmt_misc; then
+              sudo mkdir -p /proc/sys/fs/binfmt_misc
+              sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+            fi
+            printf '%s\n' ':qemu-aarch64:M::\x7f\x45\x4c\x46\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/qemu-aarch64-static:F' | sudo tee /proc/sys/fs/binfmt_misc/register
+          fi
+          cat /proc/sys/fs/binfmt_misc/qemu-aarch64
+          curl -fL --retry 5 --retry-delay 3 -o alpine-minirootfs.tar.gz \
+            https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz
+          rm -rf binfmt-test
+          mkdir binfmt-test
+          sudo tar --numeric-owner -xzf alpine-minirootfs.tar.gz -C binfmt-test
+          test "$(sudo chroot binfmt-test /bin/busybox uname -m)" = aarch64
+          sudo rm -rf binfmt-test
+          echo "qemu-aarch64 chroot works"
+
+      - name: Download active v7.4 kernel artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          run_id="${{ inputs.kernel_run_id }}"
+          if [ -z "$run_id" ]; then
+            run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml \
+              --branch main --status success --limit 1 --json databaseId \
+              --jq '.[0].databaseId')
+          fi
+          test -n "$run_id"
+          echo "KERNEL_RUN_ID=$run_id" >> "$GITHUB_ENV"
+          echo "Using nura-v7.4-kernel from build.yml run $run_id"
+          gh run view "$run_id" --repo "$GITHUB_REPOSITORY" \
+            --json databaseId,headSha,conclusion,url
+          rm -rf kernel-artifact
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+            --name nura-v7.4-kernel --dir kernel-artifact
+          ls -lh kernel-artifact
+          test "$(cat kernel-artifact/kernel-release.txt)" = "$KERNEL_RELEASE"
+          test -s "kernel-artifact/modules-${KERNEL_RELEASE}.tar.zst"
+          test -s kernel-artifact/Image
+          test -s kernel-artifact/sm6225-xiaomi-spes-sm5602.dtb
+          cat kernel-artifact/build-info.txt
+
+      - name: Fetch firmware, touch firmware, and apk-tools-static
+        run: |
+          set -eux
+          for attempt in 1 2 3; do
+            rm -f firmware-repo.tar.gz
+            if curl -fL --retry 4 --retry-delay 3 --max-time 1200 \
+                -o firmware-repo.tar.gz \
+                "https://gitlab.nura.eco/sm6225-mainline/firmwares/firmware-xiaomi-spes/-/archive/${FIRMWARE_COMMIT}/firmware-xiaomi-spes-${FIRMWARE_COMMIT}.tar.gz"; then
+              if tar -tzf firmware-repo.tar.gz >/dev/null 2>&1; then
+                break
+              fi
+            fi
+            sleep 10
+          done
+          rm -rf firmware-repo
+          mkdir -p firmware-repo
+          tar -xzf firmware-repo.tar.gz --strip-components=1 -C firmware-repo
+          test -f firmware-repo/qcom/sm6225/XIAOMI/SPES/a630_sqe.fw
+          test -f firmware-repo/qcom/sm6225/XIAOMI/SPESN/a630_sqe.fw
+          echo "$A630_SQE_SHA256  firmware-repo/qcom/sm6225/XIAOMI/SPES/a630_sqe.fw" | sha256sum -c -
+          test "$(find firmware-repo/qcom/sm6225/XIAOMI/SPES -type f | wc -l)" -eq 49
+          test "$(find firmware-repo/qcom/sm6225/XIAOMI/SPESN -type f | wc -l)" -eq 49
+
+          curl -fL --retry 5 --retry-delay 3 -o focaltech_ts_fw_samsung.bin \
+            https://raw.githubusercontent.com/Jabiyeff/android_vendor_xiaomi_spes/16.0/proprietary/vendor/firmware/focaltech_ts_fw_samsung.bin
+          echo "$FOCALTECH_SHA256  focaltech_ts_fw_samsung.bin" | sha256sum -c -
+          test "$(stat -c '%s' focaltech_ts_fw_samsung.bin)" -eq 54960
+
+          curl -fL --retry 5 --retry-delay 3 -o apk-tools-static.apk \
+            https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/apk-tools-static-3.0.15-r0.apk
+          echo "$APK_TOOLS_STATIC_SHA256  apk-tools-static.apk" | sha256sum -c -
+          rm -rf apk-tools-static
+          mkdir apk-tools-static
+          tar -xzf apk-tools-static.apk -C apk-tools-static sbin/apk.static 2> apk-extract.log || true
+          test -x apk-tools-static/sbin/apk.static
+          apk-tools-static/sbin/apk.static --version | grep -q 'apk-tools 3.0.15-r0'
+
+      - name: Build U6 full Nura/Phosh rootfs
+        run: |
+          set -eux
+          sudo -E env \
+            ROOTFS="$PWD/u6-root" \
+            APK_STATIC="$PWD/apk-tools-static/sbin/apk.static" \
+            KERNEL_ARTIFACT_DIR="$PWD/kernel-artifact" \
+            FIRMWARE_REPO_DIR="$PWD/firmware-repo" \
+            FOCALTECH_FILE="$PWD/focaltech_ts_fw_samsung.bin" \
+            SKIP_INTEGRATION=0 \
+            bash scripts/build-u6-rootfs.sh
+          sudo du -sh u6-root
+          sudo test -x u6-root/init
+          sudo test -x u6-root/usr/bin/spes-nura-boot-logger
+          sudo test -x u6-root/usr/bin/phosh-session
+          sudo test -x u6-root/usr/bin/phoc
+          sudo test -L u6-root/lib
+          sudo test -L u6-root/bin
+          sudo test -L u6-root/sbin
+          sudo test -d u6-root/usr/lib/modules/${KERNEL_RELEASE}
+          sudo test -f u6-root/usr/lib/firmware/focaltech_ts_fw_samsung.bin
+          sudo test -f u6-root/usr/lib/firmware/qcom/a630_sqe.fw
+          sudo test ! -e u6-root/etc/xdg/autostart/udiskie.desktop
+          sudo test ! -e u6-root/usr/share/dbus-1/system-services/org.freedesktop.UDisks2.service
+
+      - name: Pack U6 rootfs initramfs
+        run: |
+          set -eux
+          mkdir -p build-out
+          sudo env ROOTFS="$PWD/u6-root" LOG="$PWD/cpio-u6.log" \
+            bash -c 'cd "$ROOTFS" && find . -print0 | cpio --null -o --format=newc 2> "$LOG" | gzip -9' \
+            > build-out/initramfs-u6.cpio.gz
+          ls -lh build-out/initramfs-u6.cpio.gz
+          gzip -t build-out/initramfs-u6.cpio.gz
+          sudo python3 - "$PWD/u6-root/lib/apk/db/installed" > build-out/u6-package-manifest.txt <<'PY'
+          import sys
+          entries = []
+          for block in open(sys.argv[1], encoding="utf-8", errors="replace").read().strip().split("\n\n"):
+              name = version = ""
+              for line in block.splitlines():
+                  if line.startswith("P:"):
+                      name = line[2:]
+                  elif line.startswith("V:"):
+                      version = line[2:]
+              if name:
+                  entries.append((name, version))
+          for name, version in sorted(entries):
+              print(f"{name} {version}")
+          PY
+          wc -l build-out/u6-package-manifest.txt
+          sudo rm -rf u6-root
+          df -h /
+
+      - name: Build U6 UEFI ISO and verify metadata
+        run: |
+          set -eux
+          python3 -m pip install --break-system-packages -r scripts/requirements.txt
+          curl -fL --retry 5 --retry-delay 3 -o alpine-virt.iso \
+            https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-virt-3.25.1-aarch64.iso
+          rm -rf iso-src
+          mkdir -p iso-src
+          cp kernel-artifact/Image iso-src/Image
+          cp build-out/initramfs-u6.cpio.gz iso-src/initramfs.cpio.gz
+          cp kernel-artifact/sm6225-xiaomi-spes-sm5602.dtb iso-src/
+          python3 scripts/build-iso.py \
+            --out-dir iso-src \
+            --alpine-iso alpine-virt.iso \
+            --output build-out/nura-spes-u6.iso \
+            --dtb sm6225-xiaomi-spes-sm5602.dtb \
+            --menu-label "$U6_MENU_LABEL" \
+            --cmdline "$U6_CMDLINE"
+          ls -lh build-out/nura-spes-u6.iso
+          python3 - <<'PY'
+          import hashlib, io, os, pycdlib
+          iso = pycdlib.PyCdlib()
+          iso.open("build-out/nura-spes-u6.iso")
+          try:
+              label = iso.pvd.volume_identifier.decode("ascii").strip()
+              assert label == "alpine-virt 3.25.1 aarch64", label
+
+              def iso_file(path):
+                  buf = io.BytesIO()
+                  iso.get_file_from_iso_fp(buf, iso_path=path)
+                  return buf.getvalue()
+
+              grub = iso_file("/BOOT/GRUB/GRUB.CFG;1").decode()
+              assert os.environ["U6_CMDLINE"] in grub
+              assert os.environ["U6_MENU_LABEL"] in grub
+              assert "devicetree /boot/sm6225-xiaomi-spes-sm5602.dtb" in grub
+              dtb = iso_file("/BOOT/SPES.DTB;1")
+              with open("kernel-artifact/sm6225-xiaomi-spes-sm5602.dtb", "rb") as fp:
+                  assert dtb == fp.read()
+              initrd = iso_file("/BOOT/INITRD.GZ;1")
+              with open("build-out/initramfs-u6.cpio.gz", "rb") as fp:
+                  initrd_sha = hashlib.file_digest(fp, "sha256").hexdigest()
+              assert hashlib.sha256(initrd).hexdigest() == initrd_sha
+              image = iso_file("/BOOT/IMAGE.BIN;1")
+              with open("kernel-artifact/Image", "rb") as fp:
+                  assert image == fp.read()
+              print(f"verified ISO label={label} initrd_sha256={initrd_sha}")
+          finally:
+              iso.close()
+          PY
+          md5sum build-out/nura-spes-u6.iso build-out/initramfs-u6.cpio.gz
+
+      - name: Collect artifacts
+        run: |
+          set -eux
+          rm -rf artifact
+          mkdir -p artifact
+          cp build-out/initramfs-u6.cpio.gz artifact/
+          cp build-out/nura-spes-u6.iso artifact/
+          cp build-out/u6-package-manifest.txt artifact/
+          {
+            echo "kernel_source=https://gitlab.nura.eco/sm6225-mainline/kernels/linux"
+            echo "kernel_branch=v7.4"
+            echo "kernel_commit=$KERNEL_COMMIT"
+            echo "kernel_release=$KERNEL_RELEASE"
+            echo "kernel_artifact_run=$KERNEL_RUN_ID"
+            echo "firmware_commit=$FIRMWARE_COMMIT"
+            echo "apk_tools_static_sha256=$APK_TOOLS_STATIC_SHA256"
+            echo "u6_cmdline=$U6_CMDLINE"
+            echo "u6_menu_label=$U6_MENU_LABEL"
+            echo "u6_user=user uid=10000 gid=10000 password=nura (test-only)"
+            echo "u6_autologin_command=phosh-session"
+            echo "runner=$(uname -a)"
+            echo "qemu=$(/usr/bin/qemu-aarch64-static --version | head -n 1)"
+            echo "build_time_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } > artifact/build-info.txt
+          ( cd artifact && \
+            md5sum initramfs-u6.cpio.gz nura-spes-u6.iso u6-package-manifest.txt build-info.txt > MD5SUMS && \
+            sha256sum initramfs-u6.cpio.gz nura-spes-u6.iso u6-package-manifest.txt build-info.txt > SHA256SUMS )
+          cat artifact/build-info.txt
+          cat artifact/SHA256SUMS
+          du -sh artifact
+
+      - name: Upload U6 full Nura/Phosh ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nura-spes-u6
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 14
