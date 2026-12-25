@@ -1,16 +1,31 @@
-name: Build Nura sm6225 test boot files
+name: Build Nura v7.4 kernel and U5 diagnostic ISO
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'scripts/build-iso.py'
+      - 'scripts/initramfs-init-u5'
+      - 'scripts/spes-userspace-init-u5'
+      - 'scripts/spes-touch-test.c'
+      - 'scripts/userspace-inittab-u1b'
+      - 'scripts/requirements.txt'
 
 permissions:
   contents: read
 
 concurrency:
-  group: nura-spes-build-${{ github.ref }}
+  group: nura-spes-v7.4-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  KERNEL_COMMIT: b9242d67169514962d3c3a1e7dcc13872c5e009f
+  FIRMWARE_COMMIT: 12066b526064691a3da463f07755f6c64973f2dd
+  A630_SQE_SHA256: 57eece0d8032b0ab2467d856c304ce22f502ae8d4b2f8169b9d1ca890ceb463c
+  FOCALTECH_SHA256: 69cc26c9111effb16caf8fb5b3784979e8aea99501c790815dc24f902a936df1
+  U5_CMDLINE: console=tty0 loglevel=4 clk_ignore_unused pd_ignore_unused pmos.nosplash
 
 jobs:
   build:
@@ -31,103 +46,197 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison ca-certificates clang cpio curl \
+            bc bison ca-certificates clang cpio curl file \
             dwarves flex gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             gzip kmod libelf-dev libncurses-dev libssl-dev \
-            lld llvm lz4 make pahole python3 rsync \
+            lld llvm lz4 make pahole python3 python3-pip rsync \
             xz-utils zip zstd
 
-      - name: Clone Nura kernel and firmware
+      - name: Fetch active v7.4 kernel and firmware
         run: |
           set -eux
-          git clone --depth 1 --branch stable-sm6225 \
-            https://gitlab.nura.eco/sm6225-mainline/kernels/linux-v.7.2.1-archived.git kernel
-          git -C kernel rev-parse HEAD
+          for attempt in 1 2 3; do
+            rm -rf kernel
+            if git clone --depth 1 --single-branch --branch v7.4 \
+                https://gitlab.nura.eco/sm6225-mainline/kernels/linux.git kernel; then
+              break
+            fi
+            sleep 10
+          done
+          test "$(git -C kernel rev-parse HEAD)" = "$KERNEL_COMMIT"
           git -C kernel log -1 --oneline
-          git clone --depth 1 --branch main \
-            https://gitlab.nura.eco/sm6225-mainline/firmwares/firmware-xiaomi-spes.git firmware
-          git -C firmware rev-parse HEAD
-          git -C firmware log -1 --oneline
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) =' kernel/Makefile
 
-      - name: Configure and build kernel
+          for attempt in 1 2 3; do
+            rm -f firmware-repo.tar.gz
+            if curl -fL --retry 4 --retry-delay 3 --max-time 1200 \
+                -o firmware-repo.tar.gz \
+                "https://gitlab.nura.eco/sm6225-mainline/firmwares/firmware-xiaomi-spes/-/archive/${FIRMWARE_COMMIT}/firmware-xiaomi-spes-${FIRMWARE_COMMIT}.tar.gz"; then
+              if tar -tzf firmware-repo.tar.gz >/dev/null 2>&1; then
+                break
+              fi
+            fi
+            sleep 10
+          done
+          rm -rf firmware-repo
+          mkdir -p firmware-repo
+          tar -xzf firmware-repo.tar.gz --strip-components=1 -C firmware-repo
+          test -f firmware-repo/qcom/sm6225/XIAOMI/SPES/a630_sqe.fw
+          test -f firmware-repo/qcom/sm6225/XIAOMI/SPESN/a630_sqe.fw
+          echo "SPES files: $(find firmware-repo/qcom/sm6225/XIAOMI/SPES -type f | wc -l)"
+          echo "SPESN files: $(find firmware-repo/qcom/sm6225/XIAOMI/SPESN -type f | wc -l)"
+          echo "$A630_SQE_SHA256  firmware-repo/qcom/sm6225/XIAOMI/SPES/a630_sqe.fw" | sha256sum -c -
+
+      - name: Configure and build active v7.4 kernel
         run: |
           set -eux
-          cp config-postmarketos-qcom-sm6225.aarch64 kernel/.config
           export ARCH=arm64
-          export CROSS_COMPILE=aarch64-linux-gnu-
           export LLVM=1
-          make -C kernel olddefconfig
-          make -C kernel -j"$(nproc)" Image.gz modules dtbs
+          make -C kernel sm6225_defconfig
+          grep -E '^(CONFIG_LOCALVERSION|CONFIG_DRM_MSM|CONFIG_DRM_PANEL_XIAOMI_38_0C|CONFIG_PHY_QCOM_QUSB2|CONFIG_QCOM_SPMI_ADC5|CONFIG_REGULATOR_QCOM_USB_VBUS|CONFIG_QCOM_SOCINFO)=' kernel/.config
+          make -C kernel -j"$(nproc)" Image Image.gz modules dtbs
           make -C kernel kernelrelease
+          test "$(cat kernel/include/config/kernel.release)" = "7.4.0-sm6225"
+          test -f kernel/arch/arm64/boot/Image
+          test -f kernel/arch/arm64/boot/Image.gz
+          test -f kernel/arch/arm64/boot/dts/qcom/sm6225-xiaomi-spes-sm5602.dtb
+          test -f kernel/arch/arm64/boot/dts/qcom/sm6225-xiaomi-spesn.dtb
           ls -lh kernel/arch/arm64/boot/Image kernel/arch/arm64/boot/Image.gz
           ls -lh kernel/arch/arm64/boot/dts/qcom/sm6225-xiaomi-spes*.dtb
+          find kernel -name 'phy-qcom-qusb2.ko*' -o -name 'qcom-spmi-adc5.ko*' \
+            -o -name 'qcom_usb_vbus-regulator.ko*' -o -name 'socinfo.ko*' | sort
 
-      - name: Build minimal initramfs
+      - name: Build U5 active-v7.4 initramfs
         run: |
           set -eux
-          curl -fL --retry 3 -o alpine-minirootfs.tar.gz \
+          curl -fL --retry 5 --retry-delay 3 -o alpine-minirootfs.tar.gz \
             https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz
-          ROOTFS="$PWD/initramfs-root"
-          rm -rf "$ROOTFS"
-          mkdir -p "$ROOTFS"
-          tar -xzf alpine-minirootfs.tar.gz -C "$ROOTFS"
-          mkdir -p "$ROOTFS"/proc "$ROOTFS"/sys "$ROOTFS"/dev \
-                   "$ROOTFS"/lib/firmware "$ROOTFS"/lib/modules \
-                   "$ROOTFS"/tmp "$ROOTFS"/run "$ROOTFS"/root
+          ROOTFS="$PWD/u5-root"
+          sudo rm -rf "$ROOTFS"
+          sudo mkdir -p "$ROOTFS"
+          sudo tar --numeric-owner -xzf alpine-minirootfs.tar.gz -C "$ROOTFS"
+          sudo mkdir -p "$ROOTFS"/{proc,sys,dev,run,tmp,mnt,root} \
+            "$ROOTFS"/lib/firmware "$ROOTFS"/lib/modules
+          sudo chown -R "$(id -u)":"$(id -g)" "$ROOTFS"
 
-          # Firmware blobs (SPES + SPESN trees)
-          cp -a firmware/qcom "$ROOTFS/lib/firmware/"
+          # Firmware: SPES/SPESN trees plus direct a630_sqe and focaltech paths
+          cp -a firmware-repo/qcom "$ROOTFS/lib/firmware/"
+          install -Dm644 firmware-repo/qcom/sm6225/XIAOMI/SPES/a630_sqe.fw \
+            "$ROOTFS/lib/firmware/qcom/a630_sqe.fw"
+          curl -fL --retry 5 --retry-delay 3 -o focaltech_ts_fw_samsung.bin \
+            https://raw.githubusercontent.com/Jabiyeff/android_vendor_xiaomi_spes/16.0/proprietary/vendor/firmware/focaltech_ts_fw_samsung.bin
+          echo "$FOCALTECH_SHA256  focaltech_ts_fw_samsung.bin" | sha256sum -c -
+          install -Dm644 focaltech_ts_fw_samsung.bin \
+            "$ROOTFS/lib/firmware/focaltech_ts_fw_samsung.bin"
 
-          # Modules installed from the build we just did
+          # Modules from the active v7.4 build
           export ARCH=arm64
-          export CROSS_COMPILE=aarch64-linux-gnu-
           export LLVM=1
           make -C kernel INSTALL_MOD_PATH="$ROOTFS" INSTALL_MOD_STRIP=1 modules_install
           KREL="$(cat kernel/include/config/kernel.release)"
           echo "KREL=$KREL"
-          ls "$ROOTFS/lib/modules/$KREL" | head
+          rm -f "$ROOTFS/lib/modules/$KREL/build" "$ROOTFS/lib/modules/$KREL/source"
+          test -s "$ROOTFS/lib/modules/$KREL/modules.dep"
+          find "$ROOTFS/lib/modules/$KREL" -name 'phy-qcom-qusb2.ko*' | grep -q .
           du -sh "$ROOTFS/lib/modules/$KREL" "$ROOTFS/lib/firmware/qcom"
 
-          # Remove broken build/source symlinks from modules_install
-          rm -f "$ROOTFS/lib/modules/$KREL/build" "$ROOTFS/lib/modules/$KREL/source"
-
-          # Console device nodes needed before devtmpfs is mounted
+          # Device nodes needed before devtmpfs is mounted
           sudo mknod -m 600 "$ROOTFS/dev/console" c 5 1
+          sudo mknod -m 600 "$ROOTFS/dev/kmsg" c 1 11
           sudo mknod -m 666 "$ROOTFS/dev/null" c 1 3
-          sudo install -m 755 scripts/initramfs-init "$ROOTFS/init"
 
-          # Pack newc cpio, gzip compressed
-          cd "$ROOTFS"
-          sudo find . -print0 | sudo cpio --null -ov --format=newc 2>/tmp/cpio.log | gzip -9 > "$PWD/../initramfs.cpio.gz"
-          cd ..
-          ls -lh initramfs.cpio.gz
-          du -sh "$ROOTFS"
+          # Verified U4 BusyBox userspace base with U5 scripts
+          install -m 755 scripts/initramfs-init-u5 "$ROOTFS/init"
+          install -m 755 scripts/spes-userspace-init-u5 "$ROOTFS/etc/spes-userspace-init"
+          install -m 644 scripts/userspace-inittab-u1b "$ROOTFS/etc/inittab"
+
+          # Freestanding static aarch64 evdev diagnostic
+          mkdir -p build-out
+          clang --target=aarch64-linux-gnu -std=c11 -O2 -ffreestanding -fno-builtin \
+            -fno-stack-protector -fno-pic -no-pie -nostdlib -static -fuse-ld=lld \
+            -Wl,-e,_start -Wl,--build-id=none -Wl,-z,noexecstack \
+            -o build-out/spes-touch-test scripts/spes-touch-test.c
+          file build-out/spes-touch-test
+          file build-out/spes-touch-test | grep -q 'ARM aarch64'
+          install -m 755 build-out/spes-touch-test "$ROOTFS/usr/bin/spes-touch-test"
+
+          sudo chown -R root:root "$ROOTFS"
+          ( cd "$ROOTFS" && sudo find . -print0 | \
+              sudo cpio --null -o --format=newc 2> "$GITHUB_WORKSPACE/cpio-u5.log" | \
+              gzip -9 ) > build-out/initramfs-u5.cpio.gz
+          ls -lh build-out/initramfs-u5.cpio.gz
+          gzip -t build-out/initramfs-u5.cpio.gz
+          sudo du -sh "$ROOTFS"
+
+      - name: Build U5 UEFI ISO
+        run: |
+          set -eux
+          python3 -m pip install --break-system-packages -r scripts/requirements.txt
+          curl -fL --retry 5 --retry-delay 3 -o alpine-virt.iso \
+            https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-virt-3.25.1-aarch64.iso
+          rm -rf iso-src
+          mkdir -p iso-src
+          cp kernel/arch/arm64/boot/Image iso-src/Image
+          cp build-out/initramfs-u5.cpio.gz iso-src/initramfs.cpio.gz
+          cp kernel/arch/arm64/boot/dts/qcom/sm6225-xiaomi-spes-sm5602.dtb iso-src/
+          python3 scripts/build-iso.py \
+            --out-dir iso-src \
+            --alpine-iso alpine-virt.iso \
+            --output build-out/nura-spes-u5.iso \
+            --dtb sm6225-xiaomi-spes-sm5602.dtb \
+            --menu-label "Nura Linux 7.4.0 active v7.4 U5 - Redmi Note 11 (spes SM5602)" \
+            --cmdline "$U5_CMDLINE"
+          ls -lh build-out/nura-spes-u5.iso
+          md5sum build-out/nura-spes-u5.iso build-out/initramfs-u5.cpio.gz
 
       - name: Collect artifacts
         run: |
           set -eux
-          mkdir -p out
-          cp kernel/arch/arm64/boot/Image out/Image
-          cp kernel/arch/arm64/boot/Image.gz out/Image.gz
-          cp kernel/arch/arm64/boot/dts/qcom/sm6225-xiaomi-spes-sm5602.dtb out/
-          cp kernel/arch/arm64/boot/dts/qcom/sm6225-xiaomi-spesn.dtb out/
-          cp initramfs.cpio.gz out/
-          cp kernel/.config out/config-used
-          cat kernel/include/config/kernel.release > out/kernel-release.txt
+          mkdir -p artifact/kernel artifact/u5
+          cp kernel/arch/arm64/boot/Image artifact/kernel/Image
+          cp kernel/arch/arm64/boot/Image.gz artifact/kernel/Image.gz
+          cp kernel/arch/arm64/boot/dts/qcom/sm6225-xiaomi-spes-sm5602.dtb artifact/kernel/
+          cp kernel/arch/arm64/boot/dts/qcom/sm6225-xiaomi-spes.dtb artifact/kernel/
+          cp kernel/arch/arm64/boot/dts/qcom/sm6225-xiaomi-spesn.dtb artifact/kernel/
+          cp kernel/.config artifact/kernel/config-used
+          cat kernel/include/config/kernel.release > artifact/kernel/kernel-release.txt
+          tar --zstd -cf artifact/kernel/modules-7.4.0-sm6225.tar.zst \
+            -C u5-root lib/modules/7.4.0-sm6225
+          cp build-out/initramfs-u5.cpio.gz artifact/u5/
+          cp build-out/nura-spes-u5.iso artifact/u5/
+          cp build-out/spes-touch-test artifact/u5/
           {
+            echo "kernel_source=https://gitlab.nura.eco/sm6225-mainline/kernels/linux"
+            echo "kernel_branch=v7.4"
             echo "kernel_commit=$(git -C kernel rev-parse HEAD)"
-            echo "firmware_commit=$(git -C firmware rev-parse HEAD)"
+            echo "kernel_release=$(cat kernel/include/config/kernel.release)"
+            echo "firmware_commit=$FIRMWARE_COMMIT"
+            echo "u5_cmdline=$U5_CMDLINE"
             echo "runner=$(uname -a)"
+            echo "clang=$(clang --version | head -n 1)"
             echo "build_time_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          } > out/build-info.txt
-          ls -lh out
-          du -sh out
+            echo "run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } > artifact/build-info.txt
+          cp artifact/build-info.txt artifact/kernel/
+          cp artifact/build-info.txt artifact/u5/
+          ( cd artifact/kernel && md5sum * > MD5SUMS && sha256sum * > SHA256SUMS )
+          ( cd artifact/u5 && md5sum * > MD5SUMS && sha256sum * > SHA256SUMS )
+          cat artifact/u5/SHA256SUMS
+          cat artifact/kernel/SHA256SUMS
+          du -sh artifact/kernel artifact/u5
 
-      - name: Upload boot files
+      - name: Upload active v7.4 kernel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nura-spes-boot
-          path: out/*
+          name: nura-v7.4-kernel
+          path: artifact/kernel/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload U5 diagnostic ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nura-spes-u5
+          path: artifact/u5/
           if-no-files-found: error
           retention-days: 14

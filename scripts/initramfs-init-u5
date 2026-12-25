@@ -1,0 +1,23 @@
+#!/bin/sh
+# U5 active v7.4 minimal bootstrap on the verified U4 Alpine userspace base.
+#
+# Same minimal bootstrap as U4, plus phy-qcom-qusb2: the active v7.4
+# sm6225_defconfig builds the USB2 HS PHY as a module, and DWC3 host (which
+# carries the Ventoy NURALOG storage) does not probe without it.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+mkdir -p /proc /sys /dev /run /tmp /mnt 2>/dev/null
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+
+# Minimal module set used by verified boots; active v7.4 also needs qusb2
+# (CONFIG_PHY_QCOM_QUSB2=m) for the USB PHY before DWC3 host probes.
+for m in qcom-spmi-adc5 qcom_usb_vbus-regulator socinfo phy-qcom-qusb2; do
+  modprobe "$m" >/dev/null 2>&1 || true
+done
+mdev -s >/dev/null 2>&1 || true
+
+echo "SPES U5: PID1 exec /sbin/init (BusyBox init)" > /dev/console 2>/dev/null || true
+exec /sbin/init

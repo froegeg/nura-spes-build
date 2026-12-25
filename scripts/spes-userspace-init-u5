@@ -1,0 +1,485 @@
+#!/bin/sh
+# U5 active v7.4 kernel diagnostic on the verified U4 Alpine userspace base.
+# Executed by BusyBox init (/sbin/init) as ::sysinit after the unchanged
+# /init bootstrap has handed PID1 to real userspace init.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+TMPLOG=/tmp/spes-u5-log.txt
+TOUCHLOG=/tmp/spes-u5-touch.log
+MOUNT=/mnt/log
+TAG="SPES U5"
+CAPTURE_SECONDS=20
+LOGSTATUS="NURALOG-not-found"
+TOUCH_EVNAME=""
+TOUCH_EVENT=""
+TOUCH_RESULT="not-run"
+TOUCH_ACTIVITY="unknown"
+TOUCH_RC="not-run"
+
+say() {
+  echo "$*" > /dev/console 2>/dev/null || true
+  echo "$*" >> "$TMPLOG" 2>/dev/null || true
+}
+
+: > "$TMPLOG" 2>/dev/null || true
+mkdir -p "$MOUNT" /tmp /run 2>/dev/null || true
+
+say "=============================================="
+say "  SPES NURA MAINLINE 7.4.0 ACTIVE V7.4 ALPINE USERSPACE U5"
+say "  active v7.4 kernel diagnostic on verified U4 userspace"
+say "=============================================="
+
+# Populate device nodes after real init starts.
+mdev -s >/dev/null 2>&1 || true
+
+find_nuralog() {
+  for sysb in /sys/class/block/*; do
+    [ -e "$sysb" ] || continue
+    name=${sysb##*/}
+    case "$name" in
+      loop*|ram*|zram*|sr*|fd*|md*|dm-*) continue ;;
+    esac
+    [ -b "/dev/$name" ] || continue
+    bl=$(blkid "/dev/$name" 2>/dev/null)
+    case "$bl" in
+      *LABEL=\"NURALOG\"*|*LABEL=\'NURALOG\'*|*LABEL=NURALOG*)
+        echo "/dev/$name"
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+say "Scanning for FAT32 NURALOG..."
+FOUND=""
+i=0
+while [ $i -lt 45 ]; do
+  mdev -s >/dev/null 2>&1 || true
+  FOUND=$(find_nuralog)
+  if [ -n "$FOUND" ]; then
+    say "Found NURALOG on $FOUND after ${i}s"
+    break
+  fi
+  i=$((i + 1))
+  sleep 1
+done
+
+log_boot_context() {
+  echo "=== SPES NURA U5 ALPINE USERSPACE BOOT LOG ==="
+  echo "date_utc: $(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)"
+  echo "kernel: $(uname -a 2>/dev/null)"
+  echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+  echo "model: $(cat /proc/device-tree/model 2>/dev/null)"
+  echo "compatible: $(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null)"
+  if [ -r /proc/device-tree/qcom,board-id ]; then
+    echo -n "board-id: "
+    od -An -tx1 /proc/device-tree/qcom,board-id 2>/dev/null
+  fi
+  echo "uptime: $(cat /proc/uptime 2>/dev/null)"
+  echo "uid_gid: $(id 2>&1)"
+  echo "hostname: $(hostname 2>/dev/null)"
+  echo "os-release:"
+  cat /etc/os-release 2>/dev/null
+  echo "pid1_exe: $(readlink /proc/1/exe 2>&1)"
+  echo "pid1_comm: $(cat /proc/1/comm 2>/dev/null)"
+  echo "pid1_cmdline: $(tr '\0' ' ' < /proc/1/cmdline 2>/dev/null)"
+  echo "init_marker: ${TAG}-USERSPACE-SYSINIT-UNDER-BUSYBOX-INIT"
+  echo "kernel_source: https://gitlab.nura.ec/sm6225-mainline/kernels/linux v7.4 commit b9242d67169514962d3c3a1e7dcc13872c5e009f"
+  echo "kernel_expected: 7.4.0-sm6225 (active v7.4 defconfig sm6225_defconfig)"
+  echo "modules_tree:"
+  ls -l /lib/modules 2>/dev/null
+  echo "openrc_present: $([ -x /sbin/openrc ] && echo yes || echo no)"
+
+  echo
+  echo "================ PID1 STATUS / PROCESSES ================"
+  head -n 25 /proc/1/status 2>/dev/null
+  echo "--- ps ---"
+  ps 2>/dev/null
+
+  echo
+  echo "================ MOUNTS ================"
+  cat /proc/self/mountinfo 2>/dev/null
+  echo "--- df -k / /tmp /dev /proc /sys /mnt/log ---"
+  df -k / /tmp /dev /proc /sys "$MOUNT" 2>/dev/null
+
+  echo
+  echo "================ MODULES ================"
+  cat /proc/modules 2>/dev/null
+
+  echo
+  echo "================ DISPLAY / FRAMEBUFFER ================"
+  echo "--- /proc/fb ---"
+  cat /proc/fb 2>/dev/null
+  echo "--- /dev/fb* ---"
+  ls -l /dev/fb* 2>/dev/null
+  for g in /sys/class/graphics/fb*; do
+    [ -e "$g" ] || continue
+    echo "--- $g ---"
+    for f in name virtual_size stride bits_per_pixel blank; do
+      [ -r "$g/$f" ] && echo "$f: $(cat "$g/$f" 2>/dev/null)"
+    done
+  done
+  for c in /sys/class/drm/card*-*; do
+    [ -e "$c" ] || continue
+    echo "--- $c ---"
+    for f in status enabled name modes; do
+      [ -r "$c/$f" ] && echo "$f: $(tr '\n' ' ' < "$c/$f" 2>/dev/null)"
+    done
+  done
+
+  echo
+  echo "================ INPUT / EVDEV ================"
+  echo "--- /proc/bus/input/devices ---"
+  cat /proc/bus/input/devices 2>/dev/null
+  echo "--- /sys/class/input ---"
+  ls -l /sys/class/input 2>/dev/null
+  echo "--- /dev/input ---"
+  ls -l /dev/input 2>/dev/null
+  for e in /sys/class/input/event*; do
+    [ -e "$e" ] || continue
+    echo "--- $e ---"
+    [ -r "$e/dev" ] && echo "dev: $(cat "$e/dev" 2>/dev/null)"
+    [ -r "$e/device/name" ] && echo "device/name: $(cat "$e/device/name" 2>/dev/null)"
+    [ -r "$e/device/phys" ] && echo "device/phys: $(cat "$e/device/phys" 2>/dev/null)"
+    [ -r "$e/device/uniq" ] && echo "device/uniq: $(cat "$e/device/uniq" 2>/dev/null)"
+    [ -r "$e/device/properties" ] && echo "device/properties: $(cat "$e/device/properties" 2>/dev/null)"
+    for cap in ev key rel abs msc sw led snd ff; do
+      [ -r "$e/device/capabilities/$cap" ] && echo "capabilities/$cap: $(cat "$e/device/capabilities/$cap" 2>/dev/null)"
+    done
+  done
+  for inp in /sys/class/input/input*; do
+    [ -e "$inp" ] || continue
+    echo "--- $inp ---"
+    for f in name phys uniq properties; do
+      [ -r "$inp/$f" ] && echo "$f: $(cat "$inp/$f" 2>/dev/null)"
+    done
+    for cap in ev key rel abs msc sw led snd ff; do
+      [ -r "$inp/capabilities/$cap" ] && echo "capabilities/$cap: $(cat "$inp/capabilities/$cap" 2>/dev/null)"
+    done
+  done
+
+  echo
+  echo "================ BLOCK / UFS ================"
+  cat /proc/partitions 2>/dev/null
+  echo "--- UFS platform devices ---"
+  for d in /sys/bus/platform/devices/*ufs*; do
+    [ -e "$d" ] || continue
+    echo "--- $d ---"
+    [ -L "$d/driver" ] && echo "driver: $(readlink "$d/driver" 2>/dev/null)"
+    [ -r "$d/uevent" ] && cat "$d/uevent" 2>/dev/null
+  done
+  echo "--- block device nodes ---"
+  ls -l /dev/sd* /dev/ufs* 2>/dev/null
+  for b in /sys/class/block/*; do
+    [ -e "$b" ] || continue
+    name=${b##*/}
+    case "$name" in
+      loop*|ram*|zram*) continue ;;
+    esac
+    echo "--- $b ---"
+    [ -r "$b/size" ] && echo "size: $(cat "$b/size" 2>/dev/null)"
+    [ -r "$b/dev" ] && echo "dev: $(cat "$b/dev" 2>/dev/null)"
+    [ -r "$b/device/model" ] && echo "model: $(cat "$b/device/model" 2>/dev/null)"
+    [ -r "$b/device/vendor" ] && echo "vendor: $(cat "$b/device/vendor" 2>/dev/null)"
+  done
+
+  echo
+  echo "================ USB / TYPEC / OTG ================"
+  echo "--- /sys/bus/usb/devices ---"
+  for u in /sys/bus/usb/devices/*; do
+    [ -e "$u" ] || continue
+    echo "--- $u ---"
+    for f in busnum devnum speed version idVendor idProduct product manufacturer driver; do
+      if [ "$f" = driver ]; then
+        [ -L "$u/driver" ] && echo "driver: $(readlink "$u/driver" 2>/dev/null)"
+      else
+        [ -r "$u/$f" ] && echo "$f: $(cat "$u/$f" 2>/dev/null)"
+      fi
+    done
+  done
+  echo "--- lsusb ---"
+  lsusb 2>&1
+  echo "--- typec / usb_role / extcon ---"
+  ls -l /sys/class/typec /sys/class/usb_role /sys/class/extcon 2>/dev/null
+  for f in /sys/class/typec/port*/*; do
+    [ -f "$f" ] || continue
+    case "${f##*/}" in
+      data_role|power_role|role|preferred_role|supported_data_roles|supported_power_roles|orientation)
+        echo "$f: $(cat "$f" 2>/dev/null)"
+        ;;
+    esac
+  done
+  for f in /sys/class/usb_role/*/role; do
+    [ -r "$f" ] && echo "$f: $(cat "$f" 2>/dev/null)"
+  done
+  for f in /sys/class/extcon/*/state; do
+    [ -r "$f" ] && echo "$f: $(cat "$f" 2>/dev/null)"
+  done
+  echo "--- selected platform devices ---"
+  ls /sys/bus/platform/devices 2>/dev/null | grep -iE 'usb|phy|i2c|spmi|ufs|mdss|display|gpu|regulator|pmic|charger|bq2589|rt1711|adc|pon|rpm|smem|pinctrl|clock|interconnect|thermal|soc' | sort
+
+  echo
+  echo "================ I2C / POWER ================"
+  for d in /sys/bus/i2c/devices/*; do
+    [ -e "$d" ] || continue
+    echo "${d##*/} name=$(cat "$d/name" 2>/dev/null) driver=$(readlink "$d/driver" 2>/dev/null)"
+  done
+  for r in /sys/class/regulator/regulator.*; do
+    [ -e "$r" ] || continue
+    name=$(cat "$r/name" 2>/dev/null)
+    case "$name" in
+      *usb*|*vbus*|*otg*|*rt1711*|*bq*)
+        echo "${r##*/} name=$name state=$(cat "$r/state" 2>/dev/null) microvolts=$(cat "$r/microvolts" 2>/dev/null)"
+        ;;
+    esac
+  done
+  for ps in /sys/class/power_supply/*; do
+    [ -e "$ps" ] || continue
+    echo "--- ${ps##*/} ---"
+    for f in type status online present voltage_now current_now charge_now capacity temp; do
+      [ -r "$ps/$f" ] && echo "$f: $(cat "$ps/$f" 2>/dev/null)"
+    done
+  done
+
+  echo
+  echo "================ DMESG (FULL) ================"
+  dmesg 2>&1
+
+  echo
+  echo "================ DMESG ERR/WARN FILTER ================"
+  dmesg 2>/dev/null | grep -iE 'error|fail|warn|denied|deferred|timeout|not found|cannot|unable|invalid' | tail -n 200
+}
+
+find_touch_event() {
+  for e in /sys/class/input/event*; do
+    [ -e "$e" ] || continue
+    nm=$(cat "$e/device/name" 2>/dev/null)
+    case "$nm" in
+      *fts*|*FTS*|*focal*|*Focal*)
+        echo "${e##*/}"
+        return 0
+        ;;
+    esac
+  done
+  awk '
+    /^N: Name=/ { match_fts = ($0 ~ /fts|FTS|Focal|focal/) }
+    /^H: Handlers=/ {
+      if (match_fts) {
+        line = $0
+        sub(/^H: Handlers=/, "", line)
+        n = split(line, h, /[ \t]+/)
+        for (i = 1; i <= n; i++) {
+          if (h[i] ~ /^event[0-9]*$/) { print h[i]; exit }
+        }
+      }
+    }
+  ' /proc/bus/input/devices 2>/dev/null
+}
+
+ensure_event_node() {
+  u4_evn=$1
+  u4_node=/dev/input/$u4_evn
+  if [ ! -c "$u4_node" ]; then
+    mkdir -p /dev/input 2>/dev/null || true
+    u4_devnum=$(cat "/sys/class/input/$u4_evn/dev" 2>/dev/null)
+    if [ -n "$u4_devnum" ]; then
+      mknod "$u4_node" c "${u4_devnum%%:*}" "${u4_devnum##*:}" 2>/dev/null || true
+    fi
+  fi
+  if [ -c "$u4_node" ]; then
+    echo "$u4_node"
+  fi
+}
+
+run_touch_test() {
+  say ""
+  say "=== SPES U5 TOUCH / EVDEV DIAGNOSTIC ==="
+  mdev -s >/dev/null 2>&1 || true
+
+  TOUCH_EVNAME=$(find_touch_event)
+  if [ -n "$TOUCH_EVNAME" ]; then
+    TOUCH_EVENT=$(ensure_event_node "$TOUCH_EVNAME")
+  fi
+
+  {
+    echo
+    echo "================ TOUCH / EVDEV DIAGNOSTIC ================"
+    echo "touch_event_name: ${TOUCH_EVNAME:-not-found}"
+    echo "touch_event_node: ${TOUCH_EVENT:-not-found}"
+    echo "capture_seconds: $CAPTURE_SECONDS"
+  } >> "$TMPLOG" 2>&1
+
+  if [ -z "$TOUCH_EVENT" ]; then
+    say "fts_ts evdev event node not found"
+    echo "touch_test_result=no-fts-event-device" >> "$TMPLOG" 2>&1
+    TOUCH_RESULT="no-fts-event-device"
+    return
+  fi
+
+  say "fts_ts event node: $TOUCH_EVENT"
+  say "GET READY: touch/swipe the screen when capture starts"
+  say "Countdown: 5 seconds..."
+  u4_n=5
+  while [ $u4_n -gt 0 ]; do
+    say "  capture starts in $u4_n..."
+    sleep 1
+    u4_n=$((u4_n - 1))
+  done
+
+  say "SPES U5 TOUCH CAPTURE WINDOW OPEN (${CAPTURE_SECONDS}s) - TOUCH THE SCREEN NOW"
+  if [ -x /usr/bin/spes-touch-test ]; then
+    /usr/bin/spes-touch-test "$TOUCH_EVENT" "$CAPTURE_SECONDS" "$TOUCHLOG" /dev/console
+    TOUCH_RC=$?
+  else
+    say "ERROR: /usr/bin/spes-touch-test missing or not executable"
+    TOUCH_RC=127
+  fi
+  say "spes-touch-test exit_code=$TOUCH_RC"
+
+  {
+    echo "spes-touch-test exit_code=$TOUCH_RC"
+    if [ -f "$TOUCHLOG" ]; then
+      cat "$TOUCHLOG"
+    else
+      echo "touch_log_missing=yes"
+    fi
+  } >> "$TMPLOG" 2>&1
+
+  if [ -f "$TOUCHLOG" ]; then
+    TOUCH_RESULT=$(sed -n 's/^result=//p' "$TOUCHLOG" | tail -n 1)
+    TOUCH_ACTIVITY=$(sed -n 's/^touch_activity=//p' "$TOUCHLOG" | tail -n 1)
+  fi
+  [ -n "$TOUCH_RESULT" ] || TOUCH_RESULT="unknown"
+  [ -n "$TOUCH_ACTIVITY" ] || TOUCH_ACTIVITY="unknown"
+  say "touch_activity: $TOUCH_ACTIVITY"
+  say "touch_result: $TOUCH_RESULT"
+}
+
+collect_and_log() {
+  if [ -z "$FOUND" ]; then
+    LOGSTATUS="NURALOG-not-found"
+    return
+  fi
+
+  mount_err=$(mount -t vfat -o rw,noatime "$FOUND" "$MOUNT" 2>&1)
+  mount_rc=$?
+  if [ $mount_rc -ne 0 ]; then
+    LOGSTATUS="mount-failed on $FOUND ($mount_err)"
+    return
+  fi
+  say "Mounted $FOUND on $MOUNT"
+
+  idx=0
+  LOGFILE=""
+  DMESGFILE=""
+  while [ $idx -lt 100 ]; do
+    if [ $idx -eq 0 ]; then
+      cand=SPESLOG.TXT
+      dmesgfile=DMESG.TXT
+    else
+      cand=SPESLOG$idx.TXT
+      dmesgfile=DMESG$idx.TXT
+    fi
+    if [ ! -e "$MOUNT/$cand" ] && [ ! -e "$MOUNT/$dmesgfile" ]; then
+      LOGFILE=$cand
+      DMESGFILE=$dmesgfile
+      break
+    fi
+    idx=$((idx + 1))
+  done
+
+  if [ -z "$LOGFILE" ]; then
+    LOGSTATUS="no-free-slot on $FOUND"
+  else
+    dmesg > "$MOUNT/$DMESGFILE" 2>/dev/null || true
+    if cp "$TMPLOG" "$MOUNT/$LOGFILE"; then
+      LOGSTATUS="saved $FOUND:$LOGFILE + $DMESGFILE"
+    else
+      LOGSTATUS="write-failed on $FOUND"
+    fi
+  fi
+  sync
+  if umount "$MOUNT"; then
+    say "Unmounted $MOUNT cleanly"
+  else
+    sync
+    sleep 1
+    if umount "$MOUNT"; then
+      say "Unmounted $MOUNT cleanly (retry)"
+    else
+      LOGSTATUS="$LOGSTATUS; umount-failed"
+    fi
+  fi
+}
+
+log_boot_context >> "$TMPLOG" 2>&1
+run_touch_test
+collect_and_log
+
+# Console summary: proof of real userspace init and key hardware state.
+echo "--- SPES U5 USERSPACE SUMMARY ---" >> "$TMPLOG" 2>/dev/null
+{
+  echo "model: $(cat /proc/device-tree/model 2>/dev/null)"
+  echo "kernel: $(uname -r 2>/dev/null)"
+  echo "pid1: $(cat /proc/1/comm 2>/dev/null) exe=$(readlink /proc/1/exe 2>&1)"
+  echo "os: $(tr '\n' ' ' < /etc/os-release 2>/dev/null)"
+  echo "init_marker: ${TAG}-USERSPACE-SYSINIT-UNDER-BUSYBOX-INIT"
+  echo "kernel_source: https://gitlab.nura.ec/sm6225-mainline/kernels/linux v7.4 commit b9242d67169514962d3c3a1e7dcc13872c5e009f"
+  echo "touch_event: ${TOUCH_EVENT:-not-found}"
+  echo "touch_activity: $TOUCH_ACTIVITY"
+  echo "touch_result: $TOUCH_RESULT"
+  echo "touch_test_exit_code: $TOUCH_RC"
+  echo "fb: $(tr '\n' ' ' < /proc/fb 2>/dev/null)"
+  echo "drm:"
+  for s in /sys/class/drm/card*-*/status; do
+    [ -r "$s" ] && echo "  ${s#/sys/class/drm/}: $(cat "$s" 2>/dev/null)"
+  done
+  echo "block:"
+  cat /proc/partitions 2>/dev/null | awk 'NR > 2 && $NF !~ /^(loop|ram|zram)/ {print "  " $0}'
+  echo "usb:"
+  for u in /sys/bus/usb/devices/*; do
+    [ -e "$u" ] || continue
+    [ -r "$u/idVendor" ] || continue
+    echo "  ${u##*/}: $(cat "$u/idVendor" 2>/dev/null):$(cat "$u/idProduct" 2>/dev/null) $(cat "$u/product" 2>/dev/null)"
+  done
+  echo "typec/otg:"
+  for f in /sys/class/typec/port*/data_role /sys/class/typec/port*/power_role /sys/class/usb_role/*/role; do
+    [ -r "$f" ] && echo "  $f: $(cat "$f" 2>/dev/null)"
+  done
+  echo "log: $LOGSTATUS"
+} >> "$TMPLOG" 2>/dev/null
+
+say "--- SPES U5 USERSPACE SUMMARY ---"
+say "model: $(cat /proc/device-tree/model 2>/dev/null)"
+say "kernel: $(uname -r 2>/dev/null)"
+say "pid1: $(cat /proc/1/comm 2>/dev/null) exe=$(readlink /proc/1/exe 2>&1)"
+say "os: $(tr '\n' ' ' < /etc/os-release 2>/dev/null)"
+say "init_marker: ${TAG}-USERSPACE-SYSINIT-UNDER-BUSYBOX-INIT"
+say "kernel_source: https://gitlab.nura.ec/sm6225-mainline/kernels/linux v7.4 commit b9242d67169514962d3c3a1e7dcc13872c5e009f"
+say "touch_event: ${TOUCH_EVENT:-not-found}"
+say "touch_activity: $TOUCH_ACTIVITY"
+say "touch_result: $TOUCH_RESULT"
+say "touch_test_exit_code: $TOUCH_RC"
+say "fb: $(tr '\n' ' ' < /proc/fb 2>/dev/null)"
+for s in /sys/class/drm/card*-*/status; do
+  [ -r "$s" ] && say "  ${s#/sys/class/drm/}: $(cat "$s" 2>/dev/null)"
+done
+say "block:"
+cat /proc/partitions 2>/dev/null | awk 'NR > 2 && $NF !~ /^(loop|ram|zram)/ {print "  " $0}' | while IFS= read -r line; do say "$line"; done
+say "usb:"
+for u in /sys/bus/usb/devices/*; do
+  [ -e "$u" ] || continue
+  [ -r "$u/idVendor" ] || continue
+  say "  ${u##*/}: $(cat "$u/idVendor" 2>/dev/null):$(cat "$u/idProduct" 2>/dev/null) $(cat "$u/product" 2>/dev/null)"
+done
+say "typec/otg:"
+for f in /sys/class/typec/port*/data_role /sys/class/typec/port*/power_role /sys/class/usb_role/*/role; do
+  [ -r "$f" ] && say "  $f: $(cat "$f" 2>/dev/null)"
+done
+say "log: $LOGSTATUS"
+say "=== SPES-U5-USERSPACE-OK ==="
+say "Starting root shell(s) on tty1/tty2 now."
+
+sync
+exit 0

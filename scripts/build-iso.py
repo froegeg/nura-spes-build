@@ -58,12 +58,12 @@ def build_iso(args):
         "set timeout=5\n"
         "set default=0\n"
         "\n"
-        'menuentry "Nura Linux 7.2.9 - Redmi Note 11 (spes SM5602)" {{\n'
+        'menuentry "{menu_label}" {{\n'
         "    linux /boot/Image {cmdline}\n"
         "    devicetree /boot/{dtb}\n"
         "    initrd /boot/initramfs.cpio.gz\n"
         "}}\n"
-    ).format(cmdline=args.cmdline, dtb=dtb_name).encode()
+    ).format(menu_label=args.menu_label, cmdline=args.cmdline, dtb=dtb_name).encode()
 
     iso = pycdlib.PyCdlib()
     iso.new(
@@ -117,6 +117,11 @@ def main():
     ap.add_argument("--output", required=True, help="output ISO path")
     ap.add_argument("--dtb", default="sm6225-xiaomi-spes-sm5602.dtb")
     ap.add_argument("--label", default=ALPINE_LABEL)
+    ap.add_argument(
+        "--menu-label",
+        default="Nura Linux 7.2.9 - Redmi Note 11 (spes SM5602)",
+        help="GRUB menuentry label",
+    )
     ap.add_argument(
         "--cmdline",
         default="console=tty0 loglevel=8 clk_ignore_unused pd_ignore_unused pmos.nosplash",

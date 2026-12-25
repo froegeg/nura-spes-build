@@ -1,0 +1,8 @@
+# /etc/inittab - minimal Alpine/BusyBox userspace for the spes U1b boot.
+# OpenRC is absent; run the userspace proof/log script as sysinit, then
+# start direct BusyBox login shells on tty1/tty2 (no getty in between).
+::sysinit:/etc/spes-userspace-init
+tty1::respawn:-/bin/sh
+tty2::respawn:-/bin/sh
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r
